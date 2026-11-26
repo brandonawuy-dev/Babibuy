@@ -1,0 +1,709 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Player = Players.LocalPlayer
+
+--// RAYFIELD
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+--// REMOTES
+local Remotes = ReplicatedStorage
+    :WaitForChild("Shared")
+    :WaitForChild("Net")
+    :WaitForChild("Remotes")
+
+local RollRemote = Remotes:WaitForChild("Roll")
+local RollResultRemote = Remotes:WaitForChild("RollResult")
+local UnitBoughtRemote = Remotes:WaitForChild("UnitBought")
+
+--// HELPERS
+local function Norm(Value)
+    local Text = tostring(Value or "")
+    Text = Text:gsub("^%s+", "")
+    Text = Text:gsub("%s+$", "")
+    return string.lower(Text)
+end
+
+local function Dump(Value, Depth)
+    Depth = Depth or 0
+
+    if typeof(Value) ~= "table" or Depth > 3 then
+        return tostring(Value)
+    end
+
+    local Parts = {}
+
+    for Key, Val in pairs(Value) do
+        table.insert(Parts, tostring(Key) .. "=" .. Dump(Val, Depth + 1))
+    end
+
+    return "{" .. table.concat(Parts, ", ") .. "}"
+end
+
+--// TARGET OPTIONS
+local TargetOptions = {
+    "Gojo / Goju",
+    "Frieren / Frieran",
+    "Yhwach / Yhwack",
+    "Sukuna / Sukuno"
+}
+
+local TargetAliases = {
+    ["Gojo / Goju"] = {"Gojo", "Goju"},
+    ["Frieren / Frieran"] = {"Frieren", "Frieran"},
+    ["Yhwach / Yhwack"] = {"Yhwach", "Yhwack"},
+    ["Sukuna / Sukuno"] = {"Sukuna", "Sukuno"}
+}
+
+local SelectedTargetOptions = {
+    ["Gojo / Goju"] = true
+}
+
+local TargetNames = {}
+
+local function RebuildTargetNames()
+    TargetNames = {}
+
+    for Option, Selected in pairs(SelectedTargetOptions) do
+        if Selected then
+            local Aliases = TargetAliases[Option]
+
+            if Aliases then
+                for _, Name in ipairs(Aliases) do
+                    TargetNames[Norm(Name)] = true
+                end
+            end
+        end
+    end
+end
+
+RebuildTargetNames()
+
+--// SETTINGS
+local AutoRoll = false
+local AutoFirePrompt = true
+local DebugMode = false
+
+local RollDelay = 1
+local PromptDelay = 0.2
+local MaxPromptAttempts = 8
+local RetryInterval = 1
+local ResultTimeout = 10
+
+local MutationList = {
+    "Normal",
+    "Raijin",
+    "Honored",
+    "Apostle",
+    "Cursed",
+    "Hollow",
+    "Godspeed"
+}
+
+-- keyed by normalized name so casing differences never block a match
+local MutationSettings = {}
+
+for _, Mutation in ipairs(MutationList) do
+    MutationSettings[Norm(Mutation)] = true
+end
+
+--// STATE
+local SavedPositions = {
+    [1] = nil,
+    [2] = nil,
+    [3] = nil
+}
+
+local Busy = false          -- true = rolling is paused (target being handled or waiting for you)
+local RollLocked = false    -- true = a roll was fired and its result is not processed yet
+local PendingTarget = nil
+local Session = 0
+
+--// CHARACTER
+local function GetRoot()
+    local Character = Player.Character
+    return Character and Character:FindFirstChild("HumanoidRootPart")
+end
+
+--// NOTIFICATION
+local function Notify(Title, Content)
+    Rayfield:Notify({
+        Title = Title,
+        Content = Content,
+        Duration = 4
+    })
+end
+
+--// POSITION
+local function SavePosition(Index)
+    local Root = GetRoot()
+
+    if not Root then
+        Notify("Position", "Character not found.")
+        return
+    end
+
+    SavedPositions[Index] = Root.CFrame
+    Notify("Position Saved", "Summoner position " .. Index .. " saved.")
+end
+
+local function TeleportToPosition(Index)
+    local Root = GetRoot()
+    local Position = SavedPositions[Index]
+
+    if not Root then
+        Notify("Teleport", "Character not found.")
+        return false
+    end
+
+    if not Position then
+        Notify("Teleport", "Position " .. tostring(Index) .. " has not been saved.")
+        return false
+    end
+
+    Root.CFrame = Position
+    return true
+end
+
+--// PROMPT POSITION
+local function GetPromptPosition(Prompt)
+    local Parent = Prompt.Parent
+
+    if not Parent then
+        return nil
+    end
+
+    if Parent:IsA("Attachment") then
+        return Parent.WorldPosition
+    end
+
+    if Parent:IsA("BasePart") then
+        return Parent.Position
+    end
+
+    if Parent:IsA("Model") and Parent.PrimaryPart then
+        return Parent.PrimaryPart.Position
+    end
+
+    return nil
+end
+
+--// FIND NEAREST ENABLED PROMPT
+local function FindNearestPrompt()
+    local Root = GetRoot()
+
+    if not Root then
+        return nil
+    end
+
+    local NearestPrompt = nil
+    local NearestDistance = math.huge
+
+    for _, Object in ipairs(workspace:GetDescendants()) do
+        if Object:IsA("ProximityPrompt") and Object.Enabled then
+            local Position = GetPromptPosition(Object)
+
+            if Position then
+                local Distance = (Root.Position - Position).Magnitude
+
+                if Distance <= Object.MaxActivationDistance
+                    and Distance < NearestDistance then
+
+                    NearestDistance = Distance
+                    NearestPrompt = Object
+                end
+            end
+        end
+    end
+
+    return NearestPrompt, NearestDistance
+end
+
+--// FIRE PROMPT
+local function FirePrompt(Prompt)
+    if fireproximityprompt then
+        fireproximityprompt(Prompt)
+    else
+        Prompt:InputHoldBegin()
+        task.wait(math.max(Prompt.HoldDuration, 0.05))
+        Prompt:InputHoldEnd()
+    end
+end
+
+--// ACTIVATE NEAREST PROMPT
+local function ActivateNearestPrompt(Silent)
+    local Prompt, Distance = FindNearestPrompt()
+
+    if not Prompt then
+        if not Silent then
+            Notify("Prompt", "No enabled prompt within activation range.")
+        end
+        return false
+    end
+
+    if DebugMode then
+        print("[Goju Debug] Prompt:", Prompt:GetFullName(), math.floor(Distance))
+    end
+
+    local Success, ErrorMessage = pcall(FirePrompt, Prompt)
+
+    if not Success then
+        Notify("Prompt Error", tostring(ErrorMessage))
+        return false
+    end
+
+    return true
+end
+
+--// MATCH CHECKS
+local function IsTarget(Name, Mutation)
+    if not TargetNames[Norm(Name)] then
+        return false
+    end
+
+    return MutationSettings[Norm(Mutation)] == true
+end
+
+--// HANDLE ONE TARGET
+-- Teleports to the saved position matching the unit's roll index, fires the prompt,
+-- and returns true only when the purchase was confirmed.
+local function HandleTarget(Target, MySession)
+    if not AutoFirePrompt then
+        TeleportToPosition(Target.Index)
+        Notify("Waiting", "Auto Fire is off. Activate the prompt manually.")
+
+        while not Target.Done and Session == MySession do
+            task.wait(0.1)
+        end
+
+        return Target.Done
+    end
+
+    local Attempts = 0
+
+    while not Target.Done
+        and Session == MySession
+        and Attempts < MaxPromptAttempts do
+
+        Attempts = Attempts + 1
+
+        -- re-teleport every attempt in case something moved the character
+        TeleportToPosition(Target.Index)
+        task.wait(PromptDelay)
+
+        if Target.Done then
+            break
+        end
+
+        ActivateNearestPrompt(true)
+
+        local Started = os.clock()
+
+        while not Target.Done
+            and Session == MySession
+            and os.clock() - Started < RetryInterval do
+
+            task.wait(0.1)
+        end
+    end
+
+    return Target.Done
+end
+
+--// PROCESS QUEUE
+local function ProcessQueue(Queue, MySession)
+    local Failed = false
+
+    for _, Target in ipairs(Queue) do
+        if Session ~= MySession then
+            return
+        end
+
+        PendingTarget = Target
+
+        if not HandleTarget(Target, MySession) then
+            if Session ~= MySession then
+                return
+            end
+
+            Failed = true
+            Notify(
+                "Not Confirmed",
+                Target.Name .. " (#" .. Target.Index .. ") purchase was not confirmed."
+            )
+        end
+    end
+
+    if Session ~= MySession then
+        return
+    end
+
+    PendingTarget = nil
+
+    if Failed then
+        -- stay paused so the unit is never rolled away
+        Notify("Paused", "Fix it manually, then press Cancel / Resume in Status.")
+    else
+        Busy = false
+        Notify("Auto Roll", "All targets secured. Resuming.")
+    end
+end
+
+--// ROLL RESULT HANDLER
+local function ProcessRollResults(Results)
+    if DebugMode then
+        print("[Goju Debug] RollResult:", Dump(Results))
+    end
+
+    if Busy or typeof(Results) ~= "table" then
+        return
+    end
+
+    if Results.Name ~= nil then
+        Results = {Results}
+    end
+
+    local Queue = {}
+    local Matched = false
+
+    for _, Item in ipairs(Results) do
+        if typeof(Item) == "table" then
+            local Name = Item.Name
+            local Mutation = Item.Mutation
+            local Index = tonumber(Item.Index)
+
+            if Mutation == nil or Mutation == "" then
+                Mutation = "Normal"
+            end
+
+            if IsTarget(Name, Mutation) then
+                Matched = true
+
+                if Index and SavedPositions[Index] then
+                    table.insert(Queue, {
+                        Name = Name,
+                        Mutation = Mutation,
+                        Index = Index,
+                        Done = false
+                    })
+                else
+                    -- target found but cannot teleport: pause, never skip silently
+                    Notify(
+                        "Target Found - No Position",
+                        tostring(Name) .. " | " .. tostring(Mutation)
+                        .. "\nSave position " .. tostring(Index)
+                        .. " then collect it manually."
+                    )
+                end
+            end
+        end
+    end
+
+    if not Matched then
+        return
+    end
+
+    -- pause rolling BEFORE anything else so no further roll can fire
+    Busy = true
+    Session = Session + 1
+
+    if #Queue == 0 then
+        PendingTarget = nil
+        Notify("Paused", "Press Cancel / Resume in Status when done.")
+        return
+    end
+
+    local Found = {}
+
+    for _, Target in ipairs(Queue) do
+        table.insert(
+            Found,
+            Target.Name .. " (" .. Target.Mutation .. ", position #" .. Target.Index .. ")"
+        )
+    end
+
+    Notify("TARGET FOUND", table.concat(Found, "\n"))
+
+    task.spawn(ProcessQueue, Queue, Session)
+end
+
+--// ROLL RESULT CONNECTION
+-- Detection always finishes first, then the roll lock is released.
+RollResultRemote.OnClientEvent:Connect(function(Results, ...)
+    local Ok, Err = pcall(ProcessRollResults, Results)
+
+    if not Ok then
+        warn("[Goju] Result error:", Err)
+    end
+
+    RollLocked = false
+end)
+
+--// PURCHASE CONFIRMATION
+UnitBoughtRemote.OnClientEvent:Connect(function(...)
+    local Args = {...}
+
+    if DebugMode then
+        print("[Goju Debug] UnitBought:", Dump(Args))
+    end
+
+    local Target = PendingTarget
+
+    if not Target or Target.Done then
+        return
+    end
+
+    for _, Arg in ipairs(Args) do
+        local Name = Arg
+
+        if typeof(Arg) == "table" then
+            Name = Arg.Name
+        end
+
+        if typeof(Name) == "string" and Norm(Name) == Norm(Target.Name) then
+            Target.Done = true
+
+            Notify("Purchase Confirmed", Target.Name .. " | " .. Target.Mutation)
+            break
+        end
+    end
+end)
+
+--// AUTO ROLL LOOP
+task.spawn(function()
+    while task.wait(0.05) do
+        if AutoRoll and not Busy and not RollLocked then
+            RollLocked = true
+
+            local Ok, Err = pcall(function()
+                RollRemote:FireServer()
+            end)
+
+            if not Ok then
+                warn("[Goju] Roll error:", Err)
+                RollLocked = false
+            else
+                local Start = os.clock()
+
+                while RollLocked and os.clock() - Start < ResultTimeout do
+                    task.wait(0.05)
+                end
+
+                RollLocked = false
+                task.wait(RollDelay)
+            end
+        end
+    end
+end)
+
+--// WINDOW
+local Window = Rayfield:CreateWindow({
+    Name = "Goju Summoner Automation",
+    LoadingTitle = "Goju Summoner",
+    LoadingSubtitle = "Roll and Prompt Controller",
+    ConfigurationSaving = {
+        Enabled = false
+    },
+    KeySystem = false
+})
+
+--// POSITIONS TAB
+local PositionTab = Window:CreateTab("Positions", 4483362458)
+
+for Index = 1, 3 do
+    local CurrentIndex = Index
+
+    PositionTab:CreateButton({
+        Name = "Save Summoner Position " .. CurrentIndex,
+        Callback = function()
+            SavePosition(CurrentIndex)
+        end
+    })
+
+    PositionTab:CreateButton({
+        Name = "Teleport to Position " .. CurrentIndex,
+        Callback = function()
+            TeleportToPosition(CurrentIndex)
+        end
+    })
+end
+
+--// ROLL TAB
+local RollTab = Window:CreateTab("Auto Roll", 4483362458)
+
+RollTab:CreateToggle({
+    Name = "Auto Roll",
+    CurrentValue = false,
+    Callback = function(Value)
+        AutoRoll = Value
+        Notify("Auto Roll", Value and "Enabled" or "Disabled")
+    end
+})
+
+RollTab:CreateSlider({
+    Name = "Roll Delay",
+    Range = {0.2, 10},
+    Increment = 0.1,
+    Suffix = " seconds",
+    CurrentValue = 1,
+    Callback = function(Value)
+        RollDelay = Value
+    end
+})
+
+RollTab:CreateDropdown({
+    Name = "Select Target Names",
+    Options = TargetOptions,
+    CurrentOption = {"Gojo / Goju"},
+    MultipleOptions = true,
+    Callback = function(Options)
+        SelectedTargetOptions = {}
+
+        if typeof(Options) == "string" then
+            Options = {Options}
+        end
+
+        if typeof(Options) == "table" then
+            for _, Option in ipairs(Options) do
+                if TargetAliases[Option] then
+                    SelectedTargetOptions[Option] = true
+                end
+            end
+        end
+
+        RebuildTargetNames()
+
+        local Selected = {}
+
+        for Option in pairs(SelectedTargetOptions) do
+            table.insert(Selected, Option)
+        end
+
+        table.sort(Selected)
+
+        Notify(
+            "Target Selection",
+            #Selected > 0 and table.concat(Selected, "\n") or "No targets selected."
+        )
+    end
+})
+
+RollTab:CreateToggle({
+    Name = "Debug Prints (F9 console)",
+    CurrentValue = false,
+    Callback = function(Value)
+        DebugMode = Value
+    end
+})
+
+--// MUTATIONS TAB
+local MutationTab = Window:CreateTab("Mutations", 4483362458)
+
+for _, Mutation in ipairs(MutationList) do
+    local CurrentMutation = Mutation
+
+    MutationTab:CreateToggle({
+        Name = CurrentMutation,
+        CurrentValue = true,
+        Callback = function(Value)
+            MutationSettings[Norm(CurrentMutation)] = Value
+        end
+    })
+end
+
+--// PROMPT TAB
+local PromptTab = Window:CreateTab("ProximityPrompt", 4483362458)
+
+PromptTab:CreateToggle({
+    Name = "Auto Fire Prompt After Teleport",
+    CurrentValue = true,
+    Callback = function(Value)
+        AutoFirePrompt = Value
+        Notify("Auto Fire Prompt", Value and "Enabled" or "Disabled")
+    end
+})
+
+PromptTab:CreateSlider({
+    Name = "Wait After Teleport",
+    Range = {0.05, 3},
+    Increment = 0.05,
+    Suffix = " seconds",
+    CurrentValue = 0.2,
+    Callback = function(Value)
+        PromptDelay = Value
+    end
+})
+
+PromptTab:CreateButton({
+    Name = "Find Nearest Prompt",
+    Callback = function()
+        local Prompt, Distance = FindNearestPrompt()
+
+        if Prompt then
+            Notify(
+                "Nearest Prompt",
+                Prompt:GetFullName() .. "\nDistance: " .. math.floor(Distance) .. " studs"
+            )
+        else
+            Notify("Nearest Prompt", "No prompt in activation range.")
+        end
+    end
+})
+
+PromptTab:CreateButton({
+    Name = "Test Prompt Activation",
+    Callback = function()
+        ActivateNearestPrompt()
+    end
+})
+
+--// STATUS TAB
+local StatusTab = Window:CreateTab("Status", 4483362458)
+
+StatusTab:CreateButton({
+    Name = "Show Current Status",
+    Callback = function()
+        local Selected = {}
+
+        for Option in pairs(SelectedTargetOptions) do
+            table.insert(Selected, Option)
+        end
+
+        table.sort(Selected)
+
+        local Status =
+            "Auto Roll: " .. tostring(AutoRoll)
+            .. "\nAuto Fire Prompt: " .. tostring(AutoFirePrompt)
+            .. "\nRolling Paused: " .. tostring(Busy)
+            .. "\nRoll Locked: " .. tostring(RollLocked)
+            .. "\nSelected Targets: "
+            .. (#Selected > 0 and table.concat(Selected, ", ") or "None")
+
+        if PendingTarget then
+            Status = Status
+                .. "\nTarget: " .. PendingTarget.Name
+                .. "\nMutation: " .. PendingTarget.Mutation
+                .. "\nPosition: " .. PendingTarget.Index
+        end
+
+        Notify("Automation Status", Status)
+    end
+})
+
+StatusTab:CreateButton({
+    Name = "Cancel / Resume Rolling",
+    Callback = function()
+        Session = Session + 1
+        PendingTarget = nil
+        Busy = false
+        RollLocked = false
+
+        Notify("Resumed", "Queue cleared. Rolling resumed.")
+    end
+})
+
+--// LOADED
+Notify(
+    "Goju Summoner",
+    "Loaded. Select targets and save positions 1-3 first."
+)
